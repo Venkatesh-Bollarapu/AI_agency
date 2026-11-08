@@ -1,6 +1,12 @@
 from typing import TypedDict, Annotated
 import os
 import json
+import re
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+from groq import RateLimitError
 
 from langchain_groq import ChatGroq
 from langchain_core.prompts import PromptTemplate
@@ -32,6 +38,76 @@ load_dotenv()
 
 MAX_REPAIR_ATTEMPTS = 3
 MAX_GENERATION_ATTEMPTS = 3
+
+
+# Rate-limit retries are separate from JSON/schema validation retries.
+MAX_RATE_LIMIT_RETRIES = 5
+RATE_LIMIT_FALLBACK_DELAY = 2
+MAX_RATE_LIMIT_DELAY = 30
+
+
+def get_rate_limit_wait_seconds(exc, attempt):
+    """Use Groq's retry/reset headers when available; otherwise back off."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+
+    retry_after = headers.get("retry-after") or headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0.1, min(float(retry_after), MAX_RATE_LIMIT_DELAY))
+        except (TypeError, ValueError):
+            duration_match = re.fullmatch(
+                r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m)\s*",
+                str(retry_after),
+                re.I,
+            )
+            if duration_match:
+                value = float(duration_match.group(1))
+                unit = duration_match.group(2).lower()
+                seconds = value / 1000 if unit == "ms" else value * 60 if unit == "m" else value
+                return max(0.1, min(seconds, MAX_RATE_LIMIT_DELAY))
+
+            try:
+                reset_at = parsedate_to_datetime(retry_after)
+                if reset_at.tzinfo is None:
+                    reset_at = reset_at.replace(tzinfo=timezone.utc)
+                seconds = (reset_at - datetime.now(timezone.utc)).total_seconds()
+                return max(0.1, min(seconds, MAX_RATE_LIMIT_DELAY))
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    reset_tokens = headers.get("x-ratelimit-reset-tokens")
+    if reset_tokens:
+        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?\s*", str(reset_tokens), re.I)
+        if match:
+            value = float(match.group(1))
+            unit = (match.group(2) or "s").lower()
+            seconds = value / 1000 if unit == "ms" else value * 60 if unit == "m" else value
+            return max(0.1, min(seconds, MAX_RATE_LIMIT_DELAY))
+
+    # Fallback: 2, 4, 8, 16... seconds, capped at 30 seconds.
+    return min(RATE_LIMIT_FALLBACK_DELAY * (2 ** (attempt - 1)), MAX_RATE_LIMIT_DELAY)
+
+
+def invoke_with_rate_limit_retry(llm, messages, *, label="LLM request",
+                                 max_retries=MAX_RATE_LIMIT_RETRIES):
+    """Retry only Groq rate-limit errors; let other failures propagate."""
+    for attempt in range(1, max_retries + 2):
+        try:
+            return llm.invoke(messages)
+        except RateLimitError as exc:
+            if attempt > max_retries:
+                raise
+
+            wait_seconds = get_rate_limit_wait_seconds(exc, attempt)
+            print(
+                f"\\n[{label}] Groq rate limit reached "
+                f"(retry {attempt}/{max_retries}). "
+                f"Waiting {wait_seconds:.2f} seconds...",
+                flush=True,
+            )
+            time.sleep(wait_seconds)
+
 
 
 # ============================================================
@@ -236,7 +312,9 @@ def generate_validated_output(
 
         # Keep model/API errors separate from schema errors: do not mislabel
         # an outage, authentication failure, or rate limit as invalid JSON.
-        response = model.invoke(messages)
+        response = invoke_with_rate_limit_retry(
+            model, messages, label=label
+        )
         raw_output = response_content_to_text(response)
 
         try:
@@ -579,8 +657,8 @@ IMPORTANT WORKING RULES:
             )
         ] + messages
 
-        response = worker_model.invoke(
-            messages_with_system
+        response = invoke_with_rate_limit_retry(
+            worker_model, messages_with_system, label="Worker model"
         )
 
         print("\n========== MODEL RESPONSE ==========")
