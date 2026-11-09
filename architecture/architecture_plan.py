@@ -1,24 +1,26 @@
 from architecture.project_schema import ProjectPlan
 from langchain_groq import ChatGroq
-from pydantic import BaseModel, Field, ValidationError
-from langchain_core.exceptions import OutputParserException
-from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage
 from langchain_core.prompts import PromptTemplate
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import JsonOutputParser
 import json
 import re
 
-
-load_dotenv()
+from config import PLANNER_MODEL, MAX_GENERATION_ATTEMPTS
+from rate_limiter import invoke_with_rate_limit_retry
 
 
 # ============================================================
 # 1. MODEL
+# Uses PLANNER_MODEL from config (overridable via PLANNER_MODEL env var).
 # ============================================================
 
 planner = ChatGroq(
-    model="openai/gpt-oss-120b",
-    temperature=0
+    model=PLANNER_MODEL,
+    temperature=0,
+    max_tokens=4096,
 )
 
 
@@ -27,6 +29,9 @@ planner = ChatGroq(
 # ============================================================
 
 class FollowUpQuestions(BaseModel):
+
+    model_config = ConfigDict(extra="forbid")
+
     follow_up: bool = Field(
         description="Whether follow-up questions are required"
     )
@@ -471,16 +476,39 @@ Output format:
 )
 
 
-followup_chain = prompt1 | planner | followup_parser
-plan_chain = prompt2 | planner | plan_parser
-correction_chain = correction_prompt | planner | plan_parser
+
+# Chains are kept as prompt | parser pairs only.
+# The LLM invocation is handled explicitly via invoke_with_rate_limit_retry
+# so that all Groq rate-limit errors are caught and retried uniformly.
+followup_prompt_template = prompt1
+plan_prompt_template = prompt2
+correction_prompt_template = correction_prompt
+
+
+def _invoke_planner_chain(prompt_template, input_values, parser, label):
+    """
+    Format a prompt, invoke the planner with rate-limit handling,
+    and parse the output.  Returns the parsed dict/value.
+
+    ``format_instructions`` is baked into prompt_template via
+    partial_variables and must NOT be included in input_values.
+    """
+    formatted_prompt = prompt_template.format(**input_values)
+    messages = [HumanMessage(content=formatted_prompt)]
+    response = invoke_with_rate_limit_retry(planner, messages, label=label)
+    raw_text = response.content if isinstance(response.content, str) else str(response.content)
+    return parser.parse(raw_text)
 
 
 def get_follow_up_questions(description):
     """Return no more than two concise, scope-critical questions."""
-    raw_result = followup_chain.invoke({
-        "project_description": description
-    })
+    input_values = {
+        "project_description": description,
+    }
+    raw_result = _invoke_planner_chain(
+        followup_prompt_template, input_values, followup_parser,
+        label="Follow-up questions"
+    )
 
     result = FollowUpQuestions.model_validate(raw_result)
 
@@ -508,9 +536,9 @@ def generate_plan(
     qa,
     previous_plan=None,
     change_request="None",
-    max_attempts=3
+    max_attempts=MAX_GENERATION_ATTEMPTS
 ):
-    """Generate a plan; use a compact prompt for validation corrections."""
+    """Generate a plan; use a compact correction prompt for validation retries."""
     previous_attempt = "No previous generation attempt."
     validation_feedback = "No validation errors. Generate the plan normally."
 
@@ -526,8 +554,8 @@ def generate_plan(
     for attempt in range(1, max_attempts + 1):
         try:
             if attempt == 1:
-                # First attempt retains the existing, detailed planning prompt.
-                result = plan_chain.invoke({
+                # First attempt uses the full detailed planning prompt.
+                input_values = {
                     "project_description": description,
                     "follow_up_qa": follow_up_qa,
                     "previous_plan": previous_plan_json,
@@ -535,20 +563,28 @@ def generate_plan(
                     "previous_attempt": "No previous generation attempt.",
                     "validation_feedback": (
                         "No validation errors. Generate the plan normally."
-                    )
-                })
-
+                    ),
+                }
+                result = _invoke_planner_chain(
+                    plan_prompt_template, input_values, plan_parser,
+                    label=f"Plan generation attempt {attempt}"
+                )
             else:
-                # Do not resend the full planning prompt and previous plan.
-                # The previous generated plan already contains the current
-                # project details, including the earlier plan during revisions.
-                result = correction_chain.invoke({
+                # Correction attempts: do NOT resend the full planning prompt
+                # or the previous approved plan. The previous_attempt already
+                # contains the full generated plan. Only send the error and ask
+                # for a targeted fix to keep token counts low.
+                input_values = {
                     "project_description": description,
                     "follow_up_qa": follow_up_qa,
                     "change_request": change_request,
                     "previous_attempt": previous_attempt,
-                    "validation_feedback": validation_feedback
-                })
+                    "validation_feedback": validation_feedback,
+                }
+                result = _invoke_planner_chain(
+                    correction_prompt_template, input_values, plan_parser,
+                    label=f"Plan correction attempt {attempt}"
+                )
 
             previous_attempt = json.dumps(
                 result,
@@ -572,7 +608,7 @@ def generate_plan(
                     ),
                     "message": item.get("msg", "Invalid value"),
                     "type": item.get("type", "validation_error")
-                } 
+                }
                 for item in error.errors()
             ]
 
