@@ -1,256 +1,98 @@
-from typing import TypedDict, Annotated
-import os
+"""
+main.py
+=======
+AI Workforce Builder — main orchestration entry point.
+
+Responsibilities
+----------------
+1. Load the approved ProjectPlan from the architecture planner.
+2. Generate the minimum set of worker roles using the workforce architect.
+3. Assign each role a detailed specification (input, output, tools, criteria).
+4. Execute workers in task-dependency order derived from the ProjectPlan DAG.
+5. Evaluate each worker's output against its criteria using actual workspace files.
+6. Repair and re-evaluate up to MAX_REPAIR_ATTEMPTS times.
+7. Report final pass/fail status honestly for every agent.
+
+Design principles
+-----------------
+* Single source of truth for schemas  → imported from schemas.py
+* Single rate-limit handler           → imported from rate_limiter.py
+* All tunable constants               → imported from config.py
+* Deterministic termination           → Python-level tool budget + recursion limit
+* Honest evaluation                   → workspace files only; never invent evidence
+* Task-dependency ordering            → topological sort of ProjectPlan.tasks
+"""
+
+from __future__ import annotations
+
 import json
+import os
 import re
-import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from typing import Annotated, TypedDict
 
-from groq import RateLimitError
-
-from langchain_groq import ChatGroq
-from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.exceptions import OutputParserException
-from langchain_core.messages import (
-    HumanMessage,
-    SystemMessage
-)
-
-from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import ToolNode, tools_condition
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.output_parsers import JsonOutputParser
+from langchain_groq import ChatGroq
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from pydantic import ValidationError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
-from tools import tools
 from architecture.architecture_plan import main as planner_main
+from config import (
+    MAX_EVIDENCE_CHARS,
+    MAX_EVIDENCE_FILE_SIZE,
+    MAX_GENERATION_ATTEMPTS,
+    MAX_REPAIR_ATTEMPTS,
+    MAX_TOOL_CALLS,
+    MAX_WORKER_STEPS,
+    WORKER_MODEL,
+    WORKSPACE,
+)
+from rate_limiter import invoke_with_rate_limit_retry
+from schemas import CriterionResult, EvaluationResult, ListRoles, Role
+from tools import tools
 
 from dotenv import load_dotenv
-
 
 load_dotenv()
 
 
 # ============================================================
-# CONFIGURATION
+# MODELS
 # ============================================================
 
-MAX_REPAIR_ATTEMPTS = 3
-MAX_GENERATION_ATTEMPTS = 3
+# Orchestration model: used for role generation, spec generation, evaluation.
+model = ChatGroq(model=WORKER_MODEL, temperature=0, max_tokens=4096)
 
-
-# Rate-limit retries are separate from JSON/schema validation retries.
-MAX_RATE_LIMIT_RETRIES = 5
-RATE_LIMIT_FALLBACK_DELAY = 2
-MAX_RATE_LIMIT_DELAY = 30
-
-
-def get_rate_limit_wait_seconds(exc, attempt):
-    """Use Groq's retry/reset headers when available; otherwise back off."""
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", {}) or {}
-
-    retry_after = headers.get("retry-after") or headers.get("Retry-After")
-    if retry_after:
-        try:
-            return max(0.1, min(float(retry_after), MAX_RATE_LIMIT_DELAY))
-        except (TypeError, ValueError):
-            duration_match = re.fullmatch(
-                r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m)\s*",
-                str(retry_after),
-                re.I,
-            )
-            if duration_match:
-                value = float(duration_match.group(1))
-                unit = duration_match.group(2).lower()
-                seconds = value / 1000 if unit == "ms" else value * 60 if unit == "m" else value
-                return max(0.1, min(seconds, MAX_RATE_LIMIT_DELAY))
-
-            try:
-                reset_at = parsedate_to_datetime(retry_after)
-                if reset_at.tzinfo is None:
-                    reset_at = reset_at.replace(tzinfo=timezone.utc)
-                seconds = (reset_at - datetime.now(timezone.utc)).total_seconds()
-                return max(0.1, min(seconds, MAX_RATE_LIMIT_DELAY))
-            except (TypeError, ValueError, OverflowError):
-                pass
-
-    reset_tokens = headers.get("x-ratelimit-reset-tokens")
-    if reset_tokens:
-        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?\s*", str(reset_tokens), re.I)
-        if match:
-            value = float(match.group(1))
-            unit = (match.group(2) or "s").lower()
-            seconds = value / 1000 if unit == "ms" else value * 60 if unit == "m" else value
-            return max(0.1, min(seconds, MAX_RATE_LIMIT_DELAY))
-
-    # Fallback: 2, 4, 8, 16... seconds, capped at 30 seconds.
-    return min(RATE_LIMIT_FALLBACK_DELAY * (2 ** (attempt - 1)), MAX_RATE_LIMIT_DELAY)
-
-
-def invoke_with_rate_limit_retry(llm, messages, *, label="LLM request",
-                                 max_retries=MAX_RATE_LIMIT_RETRIES):
-    """Retry only Groq rate-limit errors; let other failures propagate."""
-    for attempt in range(1, max_retries + 2):
-        try:
-            return llm.invoke(messages)
-        except RateLimitError as exc:
-            if attempt > max_retries:
-                raise
-
-            wait_seconds = get_rate_limit_wait_seconds(exc, attempt)
-            print(
-                f"\\n[{label}] Groq rate limit reached "
-                f"(retry {attempt}/{max_retries}). "
-                f"Waiting {wait_seconds:.2f} seconds...",
-                flush=True,
-            )
-            time.sleep(wait_seconds)
-
+# Worker model: bound with tools per-agent in agent_builder.
+agent_model = ChatGroq(model=WORKER_MODEL, temperature=0, max_tokens=4096)
 
 
 # ============================================================
-# 1. SCHEMAS
+# TOOL REGISTRY
 # ============================================================
-
-
-class Role(BaseModel):
-
-    model_config = ConfigDict(extra="forbid")
-
-    input: str = Field(
-        description="The exact requirements and responsibilities assigned to this worker"
-    )
-
-    output: str = Field(
-        description=(
-            "Concrete work products this worker must create or modify, such as files, "
-            "code, configuration, APIs, tests, or other deliverables."
-        )
-    )
-
-    tools: list[str] = Field(
-        description=(
-            "Exact names of tools this worker needs. Use only names from AVAILABLE TOOLS."
-        )
-    )
-
-    evaluation_criteria: list[str] = Field(
-        description=(
-            "Specific, observable, independently verifiable criteria for this worker's work."
-        )
-    )
-
-
-class ListRoles(BaseModel):
-
-    model_config = ConfigDict(extra="forbid")
-
-    roles: list[str] = Field(
-        description="List of minimum roles required to accomplish the task"
-    )
-
-
-class CriterionResult(BaseModel):
-
-    model_config = ConfigDict(extra="forbid")
-
-    criterion: str = Field(
-        description=(
-            "The EXACT evaluation criterion being checked. "
-            "It must match the provided criterion exactly."
-        )
-    )
-
-    passed: bool = Field(
-        description="Whether this criterion is satisfied"
-    )
-
-    evidence: str = Field(
-        description="Concrete evidence used to evaluate the criterion"
-    )
-
-    reason: str = Field(
-        description="Explanation of why the criterion passed or failed"
-    )
-
-    fix_instruction: str = Field(
-        description=(
-            "If the criterion failed, provide a concrete instruction "
-            "describing what the worker should inspect or repair. "
-            "If passed, return an empty string."
-        )
-    )
-
-
-class EvaluationResult(BaseModel):
-
-    model_config = ConfigDict(extra="forbid")
-
-    results: list[CriterionResult] = Field(
-        description="Exactly one result for every evaluation criterion"
-    )
-
-    overall_passed: bool = Field(
-        description=(
-            "This field is informational only. The application will "
-            "calculate the final pass/fail decision itself."
-        )
-    )
-
-
-# ============================================================
-# 2. MODELS
-# ============================================================
-
-
-model = ChatGroq(
-    model="openai/gpt-oss-20b",
-    temperature=0,
-    max_tokens=4096
-)
-
-
-agent_model = ChatGroq(
-    model="openai/gpt-oss-20b",
-    temperature=0,
-    max_tokens=4096
-)
-
-
-# ============================================================
-# 3. TOOL REGISTRY
-# ============================================================
-
 
 available_tools = tools
 
-
-TOOL_REGISTRY = {
-    tool.name: tool
-    for tool in available_tools
-}
+TOOL_REGISTRY = {tool.name: tool for tool in available_tools}
 
 
-def get_tool_descriptions():
-
+def get_tool_descriptions() -> list[dict]:
     return [
-        {
-            "name": tool.name,
-            "description": tool.description,
-        }
+        {"name": tool.name, "description": tool.description}
         for tool in available_tools
     ]
 
 
 # ============================================================
-# 4. PROJECT PLAN HELPERS + REUSABLE GENERATION VALIDATION
+# PROJECT PLAN HELPERS
 # ============================================================
 
 
-def normalize_project_plan(project_plan):
-    """Accept a Pydantic ProjectPlan or dictionary and return a dict."""
+def normalize_project_plan(project_plan) -> dict:
+    """Accept a Pydantic ProjectPlan or dict and return a plain dict."""
     if hasattr(project_plan, "model_dump"):
         project_plan = project_plan.model_dump()
     if not isinstance(project_plan, dict):
@@ -258,104 +100,180 @@ def normalize_project_plan(project_plan):
     return project_plan
 
 
-def format_project_plan(project_plan):
-    return json.dumps(normalize_project_plan(project_plan), indent=2, ensure_ascii=False, default=str)
+def format_project_plan(project_plan) -> str:
+    return json.dumps(
+        normalize_project_plan(project_plan),
+        indent=2,
+        ensure_ascii=False,
+        default=str,
+    )
 
 
-def response_content_to_text(response):
-    """Convert a LangChain model response content value into text for JSON parsing."""
+# ============================================================
+# ROBUST JSON EXTRACTOR
+# Strips markdown code fences and conversational preambles before
+# handing raw text to JsonOutputParser, so the parser sees clean JSON.
+# ============================================================
+
+_JSON_FENCE_RE = re.compile(
+    r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE
+)
+_OUTER_OBJ_RE  = re.compile(r"\{[\s\S]*\}", re.DOTALL)
+_OUTER_ARR_RE  = re.compile(r"\[[\s\S]*\]", re.DOTALL)
+
+
+def extract_json(text: str) -> str:
+    """
+    Extract the first JSON object or array from text, discarding
+    markdown fences, preambles, and postambles.
+
+    Returns the raw JSON string.  Raises ValueError if none is found.
+    """
+    # 1. Try to find content inside a ```json ... ``` block.
+    fence_match = _JSON_FENCE_RE.search(text)
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    # 2. Try to find a bare JSON object.
+    obj_match = _OUTER_OBJ_RE.search(text)
+    if obj_match:
+        return obj_match.group(0)
+
+    # 3. Try to find a bare JSON array.
+    arr_match = _OUTER_ARR_RE.search(text)
+    if arr_match:
+        return arr_match.group(0)
+
+    raise ValueError("No JSON object or array found in LLM response.")
+
+
+def response_to_text(response) -> str:
+    """Convert a LangChain model response to a plain string."""
     content = response.content
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        text_parts = []
+        parts = []
         for part in content:
             if isinstance(part, dict) and isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
+                parts.append(part["text"])
             else:
-                text_parts.append(str(part))
-        return "\n".join(text_parts)
+                parts.append(str(part))
+        return "\n".join(parts)
     return str(content)
 
 
+# ============================================================
+# GENERATE & VALIDATE OUTPUT
+# Wraps the LLM call, robust JSON extraction, Pydantic validation,
+# and optional business-rule validation in a single retry loop.
+# ============================================================
+
+
 def generate_validated_output(
-    prompt,
-    input_values,
+    prompt_text: str,
     schema,
     *,
     validator=None,
-    max_attempts=MAX_GENERATION_ATTEMPTS,
-    label="LLM output",
+    max_attempts: int = MAX_GENERATION_ATTEMPTS,
+    label: str = "LLM output",
 ):
-    """Generate JSON, parse it, validate its schema and optional business rules.
+    """
+    Invoke the orchestration model, extract JSON, validate the schema,
+    and optionally apply a business-rule validator.
 
-    Model/API invocation errors are allowed to propagate. Only output/validation
-    failures trigger a corrective generation attempt.
+    On validation failure:
+    - Only the specific error message and the schema format instructions
+      are sent to the model, NOT the entire previous raw output.
+      This keeps correction prompts small and avoids TPM spikes.
+
+    Parameters
+    ----------
+    prompt_text:  Complete formatted prompt string.
+    schema:       Pydantic model class.
+    validator:    Optional callable(validated_output) → raises ValueError.
+    max_attempts: Maximum generation + correction attempts.
+    label:        Short label used in log output.
+
+    Returns
+    -------
+    A validated instance of ``schema``.
+
+    Raises
+    ------
+    RuntimeError after all attempts fail.
     """
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least 1.")
 
     parser = JsonOutputParser(pydantic_object=schema)
-    prompt_values = dict(input_values)
-    prompt_values["format_instructions"] = parser.get_format_instructions()
-    base_prompt = prompt.format(**prompt_values)
-    correction_feedback = None
-    last_error = None
+    format_instructions = parser.get_format_instructions()
+
+    base_messages = [HumanMessage(content=prompt_text)]
+    correction_feedback: str | None = None
+    last_error: str = ""
 
     for attempt in range(1, max_attempts + 1):
-        messages = [HumanMessage(content=base_prompt)]
-
+        messages = list(base_messages)
         if correction_feedback:
             messages.append(HumanMessage(content=correction_feedback))
 
         print(f"\n[{label}] Generation attempt {attempt}/{max_attempts}")
 
-        # Keep model/API errors separate from schema errors: do not mislabel
-        # an outage, authentication failure, or rate limit as invalid JSON.
-        response = invoke_with_rate_limit_retry(
-            model, messages, label=label
-        )
-        raw_output = response_content_to_text(response)
+        # Rate-limit errors propagate from here (invoke_with_rate_limit_retry
+        # already retries them internally).  Other exceptions (auth, model not
+        # found) propagate immediately.
+        response = invoke_with_rate_limit_retry(model, messages, label=label)
+        raw_output = response_to_text(response)
 
         try:
-            parsed_output = parser.parse(raw_output)
-            validated_output = schema.model_validate(parsed_output)
+            json_text = extract_json(raw_output)
+            parsed    = parser.parse(json_text)
+            validated = schema.model_validate(parsed)
 
             if validator is not None:
-                validator(validated_output)
+                validator(validated)
 
             print(f"[{label}] Output passed validation.")
-            return validated_output
+            return validated
 
-        except (OutputParserException, ValidationError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        except (
+            OutputParserException,
+            ValidationError,
+            ValueError,
+            TypeError,
+            json.JSONDecodeError,
+        ) as exc:
             last_error = str(exc)
-            print(f"[{label}] Validation failed: {last_error}")
+            print(f"[{label}] Validation failed (attempt {attempt}): {last_error}")
 
             if attempt == max_attempts:
                 break
 
-            correction_feedback = f"""Your previous response did not satisfy the required output format or validation rules.
-
-VALIDATION ERROR:
-{last_error}
-
-YOUR PREVIOUS OUTPUT:
-{raw_output}
-
-Correct the previous output. Preserve information that was already valid, fix every reported issue,
-and return ONLY the complete corrected JSON object. Do not return explanations or Markdown fences.
-Follow the original task and schema instructions exactly."""
+            # Send only the error and schema — NOT the full previous response.
+            # This avoids doubling the prompt size on every retry.
+            correction_feedback = (
+                f"Your previous response did not satisfy the required format.\n\n"
+                f"VALIDATION ERROR:\n{last_error}\n\n"
+                f"Return ONLY a complete JSON object matching this schema:\n"
+                f"{format_instructions}\n\n"
+                f"Do not include explanations, Markdown, or extra fields."
+            )
 
     raise RuntimeError(
         f"{label} failed validation after {max_attempts} attempts. "
-        f"Last validation error: {last_error}"
+        f"Last error: {last_error}"
     )
 
 
-def validate_role_list(role_list):
-    """Validate role-list quality beyond basic Pydantic field types."""
+# ============================================================
+# ROLE-LIST VALIDATOR
+# ============================================================
+
+
+def validate_role_list(role_list: ListRoles, project_plan: dict | None = None) -> None:
     if not role_list.roles:
-        raise ValueError("The roles list cannot be empty for a non-empty approved project plan.")
+        raise ValueError("The roles list cannot be empty.")
 
     cleaned = [name.strip() for name in role_list.roles]
     if any(not name for name in cleaned):
@@ -364,57 +282,62 @@ def validate_role_list(role_list):
     if len(cleaned) != len(set(name.casefold() for name in cleaned)):
         raise ValueError("The roles list contains duplicate role names.")
 
-
-def roles_generator(project_plan, available_tools):
-    prompt = PromptTemplate(
-        template="""
-You are the workforce architect of a software development agency.
-
-Your task is to decide the MINIMUM distinct developer roles required to
-complete the APPROVED PROJECT PLAN below.
-
-APPROVED PROJECT PLAN (SOURCE OF TRUTH):
-{project_plan}
-
-AVAILABLE TOOLS:
-{available_tools}
-
-Rules:
-1. Derive responsibilities only from the approved plan.
-2. Create only roles that are genuinely necessary.
-3. Prefer fewer capable roles over unnecessary specialization.
-4. Every role must have a distinct responsibility.
-5. Cover the planned tasks and deliverables; do not invent features.
-6. Do not use the original user description as an alternative source of requirements.
-7. Return role names only, with no explanations.
-
-{format_instructions}
-""",
-        input_variables=["project_plan", "available_tools", "format_instructions"],
-    )
-
-    result = generate_validated_output(
-        prompt,
-        {
-            "project_plan": format_project_plan(project_plan),
-            "available_tools": json.dumps(available_tools, indent=2),
-        },
-        ListRoles,
-        validator=validate_role_list,
-        label="Workforce role selection",
-    )
-
-    # Return a plain dictionary to preserve the interface used by full_community.
-    return result.model_dump()
+    # Prevent collapsing multi-tier projects onto 1 single overloaded agent
+    if project_plan:
+        tasks = project_plan.get("tasks", [])
+        tech = project_plan.get("technical_stack", {})
+        has_fe = bool(tech.get("frontend"))
+        has_be = bool(tech.get("backend"))
+        if len(tasks) >= 4 and has_fe and has_be and len(cleaned) < 2:
+            raise ValueError(
+                "This project contains both frontend and backend tasks. "
+                "Divide the work between at least 2 specialized roles "
+                "(e.g. Frontend Developer, Backend Developer), not a single role."
+            )
 
 
-
-# 5. AGENT SPECIFICATION GENERATOR
+# ============================================================
+# STEP 1: ROLES GENERATOR
 # ============================================================
 
 
-def validate_agent_stack(stack):
-    """Validate tool references and required content in a worker specification."""
+def roles_generator(project_plan: dict, available_tools: list[dict]) -> dict:
+    """Ask the workforce architect for the minimum set of roles."""
+    plan_text = format_project_plan(project_plan)
+
+    prompt_text = (
+        "You are the workforce architect of a software development agency.\n\n"
+        "Your task is to design an effective multi-agent software development team "
+        "to complete the APPROVED PROJECT PLAN below.\n\n"
+        "APPROVED PROJECT PLAN (SOURCE OF TRUTH):\n"
+        f"{plan_text}\n\n"
+        "AVAILABLE TOOLS:\n"
+        f"{json.dumps(available_tools, indent=2)}\n\n"
+        "Rules:\n"
+        "1. Derive responsibilities only from the approved plan.\n"
+        "2. Divide the planned tasks across specialized developer roles so each agent has a focused, achievable scope.\n"
+        "3. For full-stack applications with both frontend and backend components, create at least a Frontend Developer and a Backend Developer. If there are documentation or QA tasks, include a Technical Writer or QA Engineer.\n"
+        "4. Do NOT assign the entire project to a single role (e.g. do NOT return just one 'Full-Stack Developer' for multi-part projects).\n"
+        "5. Every role must have a distinct responsibility and own a specific subset of the planned tasks.\n"
+        "6. Return role names only, with no explanations.\n\n"
+        f"{JsonOutputParser(pydantic_object=ListRoles).get_format_instructions()}"
+    )
+
+    result = generate_validated_output(
+        prompt_text,
+        ListRoles,
+        validator=lambda rl: validate_role_list(rl, project_plan),
+        label="Workforce role selection",
+    )
+    return result.model_dump()
+
+
+# ============================================================
+# AGENT SPECIFICATION VALIDATOR
+# ============================================================
+
+
+def validate_agent_stack(stack: Role) -> None:
     for field_name in ("input", "output"):
         value = getattr(stack, field_name)
         if not value.strip():
@@ -423,614 +346,743 @@ def validate_agent_stack(stack):
     if not stack.evaluation_criteria:
         raise ValueError("At least one evaluation criterion is required.")
 
-    if any(not criterion.strip() for criterion in stack.evaluation_criteria):
+    if any(not c.strip() for c in stack.evaluation_criteria):
         raise ValueError("Evaluation criteria cannot contain empty strings.")
 
     if len(stack.tools) != len(set(stack.tools)):
         raise ValueError("The tools list contains duplicate tool names.")
 
-    unknown_tools = [name for name in stack.tools if name not in TOOL_REGISTRY]
-    if unknown_tools:
-        available_names = sorted(TOOL_REGISTRY.keys())
+    unknown = [name for name in stack.tools if name not in TOOL_REGISTRY]
+    if unknown:
+        available = sorted(TOOL_REGISTRY.keys())
         raise ValueError(
-            f"Unknown tool name(s): {unknown_tools}. "
-            f"Use only these exact available tool names: {available_names}"
+            f"Unknown tool name(s): {unknown}. "
+            f"Use only: {available}"
         )
 
+    # task_ids, if provided, should reference valid task IDs.
+    # Actual cross-reference with the plan is done in full_community.
 
-def agent_stack_generator(role, project_plan, available_tools):
-    prompt = PromptTemplate(
-        template="""
-You are an expert AI workforce architect designing ONE worker agent.
 
-APPROVED PROJECT PLAN (SOURCE OF TRUTH):
-{project_plan}
+# ============================================================
+# STEP 2: AGENT SPECIFICATION GENERATOR
+# ============================================================
 
-AGENT ROLE:
-{role}
 
-AVAILABLE TOOLS:
-{available_tools}
+def agent_stack_generator(
+    role: str,
+    project_plan: dict,
+    available_tools: list[dict],
+) -> dict:
+    """Generate input/output/tools/criteria/task_ids for one worker role."""
+    plan_text = format_project_plan(project_plan)
 
-Create a practical specification for this role with exactly these fields:
-- input
-- output
-- tools
-- evaluation_criteria
+    # List planned task IDs so the model can correctly associate them.
+    task_summary = "\n".join(
+        f"  {t['task_id']}: {t['title']}"
+        for t in project_plan.get("tasks", [])
+    )
 
-RULES:
-1. The agent must perform real work and produce the artifacts required by its responsibility.
-2. The input field must describe exactly which parts of the approved plan this agent owns.
-3. The output field must describe concrete deliverables, not merely a summary.
-4. Do not assign the entire project to every agent.
-5. Do not invent features, technologies, requirements, or deliverables absent from the plan.
-6. Keep the agent's responsibility distinct from other roles.
-7. Select only exact tool names from AVAILABLE TOOLS. Never invent tool names.
-8. Prefer the minimum tools needed to complete and verify the work. An empty tools list is allowed if no tool is needed.
-9. Create specific, observable, independently verifiable evaluation criteria for THIS agent only.
-10. Do not include criteria belonging exclusively to another role.
-11. Describe work in future/required-work language because the worker has not executed yet.
-12. Preserve consistency with the approved plan, including its technology stack and deliverables.
-13. Do not generate a role field; the role is supplied by the application.
-14. Do not generate a system_prompt; the application constructs common worker instructions in Python.
-
-{format_instructions}
-""",
-        input_variables=["project_plan", "role", "available_tools", "format_instructions"],
+    prompt_text = (
+        "You are an expert AI workforce architect designing ONE worker agent.\n\n"
+        "APPROVED PROJECT PLAN (SOURCE OF TRUTH):\n"
+        f"{plan_text}\n\n"
+        "PLANNED TASK IDs (for task_ids field):\n"
+        f"{task_summary}\n\n"
+        "AGENT ROLE:\n"
+        f"{role}\n\n"
+        "AVAILABLE TOOLS:\n"
+        f"{json.dumps(available_tools, indent=2)}\n\n"
+        "Create a practical specification with exactly these fields:\n"
+        "  - role           (must equal the AGENT ROLE above, copied exactly)\n"
+        "  - task_ids       (list of task IDs from the plan this agent owns)\n"
+        "  - input          (requirements and responsibilities)\n"
+        "  - output         (concrete deliverables: files, endpoints, tests)\n"
+        "  - tools          (exact names from AVAILABLE TOOLS only)\n"
+        "  - evaluation_criteria (observable, file-verifiable criteria)\n\n"
+        "RULES:\n"
+        "1. The agent must produce actual artifacts required by its tasks.\n"
+        "2. input describes which planned tasks this agent owns.\n"
+        "3. output describes concrete deliverables, not summaries.\n"
+        "4. Do not assign the entire project to every agent.\n"
+        "5. Do not invent features absent from the plan.\n"
+        "6. Keep this agent's responsibility distinct from other roles.\n"
+        "7. Use only exact tool names from AVAILABLE TOOLS.\n"
+        "8. Prefer the minimum tools needed. An empty list is allowed.\n"
+        "9. Evaluation criteria must be specific and independently verifiable.\n"
+        "10. Do not include criteria belonging exclusively to another role.\n"
+        "11. Do NOT generate a system_prompt field.\n"
+        "12. The 'role' field must exactly match the AGENT ROLE string above.\n\n"
+        f"{JsonOutputParser(pydantic_object=Role).get_format_instructions()}"
     )
 
     validated_stack = generate_validated_output(
-        prompt,
-        {
-            "project_plan": format_project_plan(project_plan),
-            "role": role,
-            "available_tools": json.dumps(available_tools, indent=2),
-        },
+        prompt_text,
         Role,
         validator=validate_agent_stack,
         label=f"{role} specification",
     )
 
-    # The role is trusted input from roles_generator, not something to ask the
-    # second LLM call to repeat. Convert the validated model to the dict shape
-    # expected by agent_builder and the evaluator.
-    return {
-        "role": role,
-        **validated_stack.model_dump(),
-    }
+    return validated_stack.model_dump()
 
 
-
-# 6. RESOLVE TOOLS
+# ============================================================
+# RESOLVE TOOLS
 # ============================================================
 
 
-def resolve_tools(tool_names):
-    """Resolve validated tool names to actual LangChain tool objects."""
+def resolve_tools(tool_names: list[str]) -> list:
+    """Resolve validated tool names to LangChain tool objects."""
     resolved = []
-    unknown_tools = []
-
+    unknown  = []
     for name in tool_names:
         tool = TOOL_REGISTRY.get(name)
         if tool is None:
-            unknown_tools.append(name)
+            unknown.append(name)
         else:
             resolved.append(tool)
-
-    if unknown_tools:
-        raise ValueError(f"Cannot build worker. Unknown tool names: {unknown_tools}")
-
+    if unknown:
+        raise ValueError(f"Cannot build worker. Unknown tool names: {unknown}")
     return resolved
 
 
 # ============================================================
-# 7. AGENT STATE
+# AGENT STATE
+# tool_call_count and last_tool_call_key enable Python-level
+# termination controls independent of the system prompt.
 # ============================================================
 
 
 class AgentState(TypedDict):
-
-    messages: Annotated[
-        list,
-        add_messages
-    ]
+    messages:          Annotated[list, add_messages]
+    tool_call_count:   int
+    last_tool_call_key: str   # "{tool_name}::{args_json}" of previous call
+    npm_install_count: int
 
 
 # ============================================================
-# 8. BUILD ACTUAL AGENT
+# AGENT BUILDER
+# Assembles the LangGraph graph for one worker with:
+#   - Hard tool-call budget (MAX_TOOL_CALLS)
+#   - Duplicate tool-call detection & interception
+#   - Explicit recursion_limit passed at invoke time
 # ============================================================
 
+_SYSTEM_PROMPT_RULES = """
+WORKING RULES:
 
-def agent_builder(agent_stack):
-
-    generated_prompt = f"""You are the {agent_stack['role']}.
-
-YOUR ASSIGNED RESPONSIBILITIES:
-{agent_stack['input']}
-
-EXPECTED OUTPUT:
-{agent_stack['output']}
-
-AVAILABLE TOOLS ASSIGNED TO YOU:
-{json.dumps(agent_stack.get('tools', []), indent=2)}
-
-EVALUATION CRITERIA:
-{json.dumps(agent_stack.get('evaluation_criteria', []), indent=2)}
-
-Perform only the responsibilities assigned to this role. Use the assigned tools
-when needed, inspect existing files before modifying them, verify your work,
-and report limitations honestly. Do not invent requirements or claim work you
-have not performed.
+1. Treat the task message as your single source of truth.
+2. Use available tools to create, read, modify, and inspect files.
+3. Actually perform the work. Do not describe it without doing it.
+4. The evaluation criteria are your completion checklist.
+5. Verify each criterion with actual tool results before finishing.
+6. Never claim that something was created unless you actually created it.
+7. Never invent tool results, file contents, or test outcomes.
+8. Inspect files after modifying them to confirm changes.
+9. Keep files, imports, paths, and dependencies consistent.
+10. If a tool fails, investigate the error and retry if appropriate.
+11. Report limitations honestly rather than claiming completion.
+12. Do not claim work belonging to another agent's role.
+13. STOPPING: When all required files are created and criteria are met,
+    provide a brief final summary and DO NOT call any further tools.
+    You have a limited tool budget; use it efficiently.
+14. Never start a background server. Use build/test commands instead.
+15. CREATING IMAGES AND MEDIA ASSETS:
+    - Never write fake plain-text into .jpg, .png, or .gif files using write_file
+      (e.g. do not call write_file with 'placeholder image' into a .jpg file).
+    - To create local image files on disk, ALWAYS use the `create_image` tool:
+        create_image(filepath='assets/hero.jpg', width=1200, height=600, title='Food Delivery')
+        create_image(filepath='assets/restaurant1.jpg', width=400, height=300, title='Burger Place')
+    - For vector graphics, write valid .svg XML files using `write_file` (e.g. assets/icon.svg).
+    - Alternatively, in HTML/CSS you may use standard placeholder URLs
+      (e.g. https://placehold.co/600x400/png?text=Hero or Unsplash URLs).
+    - Every local asset referenced in your code (e.g. <img src="assets/...">)
+      MUST actually exist on disk as a valid file. Never leave referenced images missing.
+16. PROJECT STRUCTURE & AVOIDING PACKAGE INSTALL LOOPS:
+    - Write code files directly! Create package.json, index.html, src/App.js, server.js using write_file.
+    - Never run `npx create-react-app` or heavy generators (they hang or fail).
+    - Do NOT run `npm install` multiple times. Focus your steps on writing actual source code files.
+    - Keep mock data JSON concise (e.g. 3-5 clean entries) to prevent JSON syntax issues.
 """
 
-    worker_rules = """
-You are a software developer responsible for actually completing
-the assigned task.
 
-IMPORTANT WORKING RULES:
+def agent_builder(agent_stack: dict):
+    """
+    Build and compile a LangGraph agent graph for one worker role.
 
-1. Treat the approved project plan included in your task message as the single source of truth.
-
-2. Understand your assigned role and assigned responsibilities before taking action.
-
-3. Use available tools whenever the task requires creating,
-   reading, modifying, searching, or inspecting files.
-
-4. Actually perform the requested work.
-   Do not merely describe what should be done.
-
-5. Treat the evaluation criteria as your completion checklist.
-
-6. Verify every criterion that can be verified with your tools.
-
-7. Use actual tool results as evidence.
-
-8. Never assume that something passed simply because
-   you intended to implement it.
-
-9. Never claim that something was created unless you actually
-   created it.
-
-10. Never claim that something was verified unless you actually
-    verified it.
-
-11. Inspect important files after modifying them.
-
-12. Keep files, imports, paths, dependencies, and references consistent.
-
-13. If you discover an error, fix it before finishing.
-
-14. Do not create unnecessary functionality.
-
-15. If a tool fails, investigate and retry when possible.
-
-16. If a required capability is unavailable, report the limitation
-    instead of pretending the task was completed.
-
-17. Never invent tool results, file contents, test results,
-    API responses, or runtime behavior.
-
-18. Do not claim work belonging to another agent.
-
-19. Continue working until the assigned task is actually complete.
-
-20. The evaluation criteria are a completion checklist.
-    They are NOT instructions to simply claim that the criteria passed.
-
-21. Before finishing, inspect your work and verify the criteria
-    using actual evidence whenever possible.
-"""
-
-    system_prompt = (
-        generated_prompt
-        + "\n\n"
-        + worker_rules
+    Termination controls (Python-level, not prompt-level):
+    - tool_call_count >= MAX_TOOL_CALLS: route to END, not tools.
+    - Identical repeated tool call: inject a ToolMessage telling the
+      model to proceed without repeating, then route back to agent.
+    """
+    role   = agent_stack["role"]
+    system = (
+        f"You are the {role}.\n\n"
+        f"YOUR ASSIGNED RESPONSIBILITIES:\n{agent_stack['input']}\n\n"
+        f"EXPECTED OUTPUT:\n{agent_stack['output']}\n\n"
+        f"YOUR EVALUATION CRITERIA:\n"
+        f"{json.dumps(agent_stack.get('evaluation_criteria', []), indent=2)}\n\n"
+        f"TOOLS ASSIGNED TO YOU:\n"
+        f"{json.dumps(agent_stack.get('tools', []), indent=2)}"
+        + _SYSTEM_PROMPT_RULES
     )
 
-    tool_names = agent_stack.get(
-        "tools",
-        []
-    )
-
-    real_tools = resolve_tools(
-        tool_names
-    )
+    tool_names  = agent_stack.get("tools", [])
+    real_tools  = resolve_tools(tool_names)
 
     if real_tools:
-
-        worker_model = agent_model.bind_tools(
-            real_tools
-        )
-
+        worker_model = agent_model.bind_tools(real_tools)
+        tool_node    = ToolNode(real_tools)
     else:
-
         worker_model = agent_model
+        tool_node    = None
 
-
-    def call_model(state):
-
-        messages = state["messages"]
-
-        messages_with_system = [
-            SystemMessage(
-                content=system_prompt
-            )
-        ] + messages
-
+    # -- Agent node --
+    def call_model(state: AgentState) -> dict:
+        messages_with_system = [SystemMessage(content=system)] + state["messages"]
         response = invoke_with_rate_limit_retry(
-            worker_model, messages_with_system, label="Worker model"
+            worker_model, messages_with_system, label=f"{role} worker"
         )
-
-        print("\n========== MODEL RESPONSE ==========")
+        print(f"\n========== {role}: MODEL RESPONSE ==========")
         print(response)
+        return {"messages": [response]}
 
+    # -- Routing: enforce tool budget and detect duplicate calls --
+    def should_continue(state: AgentState):
+        last_message = state["messages"][-1]
+
+        # No tool calls requested → agent is done.
+        if not getattr(last_message, "tool_calls", None):
+            return END
+
+        # Hard budget: prevent infinite loops.
+        if state["tool_call_count"] >= MAX_TOOL_CALLS:
+            print(
+                f"\n[{role}] Tool call budget ({MAX_TOOL_CALLS}) exhausted. "
+                "Routing to END."
+            )
+            return END
+
+        return "tools"
+
+    # -- Tool guard: intercept duplicate calls before execution --
+    def tool_guard(state: AgentState) -> dict:
+        """
+        Called instead of the raw ToolNode.  Increments the counter,
+        detects duplicate calls, and either executes normally or injects
+        a blocking ToolMessage.
+        """
+        last_message = state["messages"][-1]
+        tool_calls   = getattr(last_message, "tool_calls", [])
+
+        new_count = state["tool_call_count"] + len(tool_calls)
+        npm_count = state.get("npm_install_count", 0)
+
+        # Check for duplicate: compare first tool call against last key.
+        if tool_calls:
+            tc  = tool_calls[0]
+            key = f"{tc['name']}::{json.dumps(tc.get('args', {}), sort_keys=True)}"
+
+            # 1. Duplicate tool call interception
+            if key == state["last_tool_call_key"]:
+                print(
+                    f"\n[{role}] Duplicate tool call detected: {tc['name']}. "
+                    "Blocking and instructing agent to proceed."
+                )
+                block_msg = ToolMessage(
+                    tool_call_id=tc["id"],
+                    content=(
+                        "DUPLICATE TOOL CALL BLOCKED. "
+                        f"You just called '{tc['name']}' with identical arguments. "
+                        "The result is the same as before. "
+                        "Analyze the previous result and either proceed to the next "
+                        "step or provide your final summary without calling tools again."
+                    ),
+                )
+                return {
+                    "messages": [block_msg],
+                    "tool_call_count": new_count,
+                    "last_tool_call_key": key,
+                    "npm_install_count": npm_count,
+                }
+
+            # 2. Repeated npm install loop interception
+            if tc["name"] == "run_command":
+                cmd = str(tc.get("args", {}).get("command", "")).lower().strip()
+                if "npm install" in cmd or "npm i " in cmd or cmd == "npm i":
+                    if npm_count >= 1:
+                        print(f"\n[{role}] Repeated npm install intercepted. Directing agent to write code files.")
+                        block_msg = ToolMessage(
+                            tool_call_id=tc["id"],
+                            content=(
+                                "COMMAND NOT NEEDED: You have already run npm install. "
+                                "Do NOT run npm install repeatedly with different package flags. "
+                                "Proceed directly to creating your application source code files "
+                                "(e.g. index.html, src/App.js, server.js, etc.) using write_file."
+                            ),
+                        )
+                        return {
+                            "messages": [block_msg],
+                            "tool_call_count": new_count,
+                            "last_tool_call_key": key,
+                            "npm_install_count": npm_count + 1,
+                        }
+                    npm_count += 1
+
+            last_key = key
+        else:
+            last_key = state["last_tool_call_key"]
+
+        # Execute normally via ToolNode.
+        tool_result = tool_node.invoke(state)
         return {
-            "messages": [response]
+            "messages": tool_result.get("messages", []),
+            "tool_call_count": new_count,
+            "last_tool_call_key": last_key,
+            "npm_install_count": npm_count,
         }
 
-
-    graph = StateGraph(
-        AgentState
-    )
-
-
-    graph.add_node(
-        "agent",
-        call_model
-    )
-
+    # -- Build graph --
+    graph = StateGraph(AgentState)
+    graph.add_node("agent", call_model)
 
     if real_tools:
-
-        tool_node = ToolNode(
-            real_tools
-        )
-
-        graph.add_node(
-            "tools",
-            tool_node
-        )
-
-        graph.add_edge(
-            START,
-            "agent"
-        )
-
-        graph.add_conditional_edges(
-
-            "agent",
-
-            tools_condition,
-
-            {
-                "tools": "tools",
-                END: END
-            }
-        )
-
-        graph.add_edge(
-            "tools",
-            "agent"
-        )
-
+        graph.add_node("tools", tool_guard)
+        graph.add_edge(START, "agent")
+        graph.add_conditional_edges("agent", should_continue, {"tools": "tools", END: END})
+        graph.add_edge("tools", "agent")
     else:
-
-        graph.add_edge(
-            START,
-            "agent"
-        )
-
-        graph.add_edge(
-            "agent",
-            END
-        )
-
+        graph.add_edge(START, "agent")
+        graph.add_edge("agent", END)
 
     return graph.compile()
 
 
 # ============================================================
-# 9. WORKSPACE EVIDENCE
+# WORKSPACE EVIDENCE (scoped & token-capped)
 # ============================================================
 
+_IGNORED_DIRS = {
+    ".git", ".venv", "venv", "__pycache__",
+    "node_modules", "dist", "build", ".next",
+}
 
-def get_workspace_evidence(max_chars=30000, max_file_chars=5000):
-    evidence = []
-    total_chars = 0
-    ignored_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules", "dist", "build", ".next"}
-    allowed_extensions = {
-        ".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".css", ".json",
-        ".md", ".txt", ".yml", ".yaml", ".toml", ".ini", ".sql", ".sh"
-    }
+# Text-based source and config files whose contents are read into evidence
+_ALLOWED_EXTENSIONS = {
+    # Web / Frontend
+    ".html", ".htm", ".css", ".scss", ".sass", ".less",
+    ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".svg",
+    # Backend / General Languages
+    ".py", ".java", ".go", ".rs", ".c", ".cpp", ".h", ".cs", ".php", ".rb",
+    # Data / Config / Shell / Docs
+    ".json", ".json5", ".yaml", ".yml", ".toml", ".xml", ".ini",
+    ".sql", ".prisma", ".graphql", ".gql", ".proto",
+    ".md", ".txt", ".sh", ".bash", ".csv",
+}
 
-    if not os.path.isdir("./workspace"):
+# Binary and media asset extensions inspected for validity without dumping raw bytes
+_BINARY_ASSET_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+}
+
+
+def get_workspace_evidence(
+    max_chars:     int = MAX_EVIDENCE_CHARS,
+    max_file_chars: int = MAX_EVIDENCE_FILE_SIZE,
+) -> str:
+    """
+    Collect workspace evidence for the evaluator.
+
+    Returns a compact evidence block containing:
+    1. A file-tree overview (all files, with sizes).
+    2. Inspection of binary/media assets (validating image magic bytes vs fake plain-text).
+    3. Content previews of each relevant text source file, capped per file and in total.
+
+    The total character budget is kept within max_chars to prevent
+    TPM spikes when evidence is included in evaluation prompts.
+    """
+    if not os.path.isdir(WORKSPACE):
         return "[WORKSPACE DIRECTORY DOES NOT EXIST]"
 
-    for root, dirs, files in os.walk("./workspace"):
-        dirs[:] = [d for d in dirs if d not in ignored_dirs]
+    # --- Build file tree and sort files into text vs binary ---
+    tree_lines = []
+    text_file_paths = []
+    binary_file_paths = []
+
+    for root, dirs, files in os.walk(WORKSPACE):
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS)
         for filename in sorted(files):
             path = os.path.join(root, filename)
-            if os.path.splitext(filename)[1].lower() not in allowed_extensions:
-                continue
+            ext  = os.path.splitext(filename)[1].lower()
             try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read(max_file_chars)
-                block = f"\n===== FILE: {path} =====\n{content}\n"
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+            rel = os.path.relpath(path, WORKSPACE)
+            tree_lines.append(f"  {rel}  ({size:,} bytes)")
+
+            if ext in _ALLOWED_EXTENSIONS:
+                text_file_paths.append((path, rel))
+            elif ext in _BINARY_ASSET_EXTENSIONS:
+                binary_file_paths.append((path, rel, ext, size))
+
+    if not tree_lines:
+        return "[NO FILES IN WORKSPACE]"
+
+    header = "WORKSPACE FILE TREE:\n" + "\n".join(tree_lines)
+    evidence = [header]
+    total = len(header)
+
+    # --- Inspect binary/media assets (report validity, size, format) ---
+    if binary_file_paths:
+        asset_lines = ["\nMEDIA & BINARY ASSETS STATUS:"]
+        for path, rel, ext, size in binary_file_paths:
+            if size == 0:
+                asset_lines.append(f"  - {rel}: [EMPTY FILE (0 bytes) - FAILED / INCOMPLETE]")
+                continue
+
+            try:
+                with open(path, "rb") as bf:
+                    head = bf.read(64)
+
+                fmt = ext.lstrip(".").upper()
+                is_valid = False
+                if ext in {".jpg", ".jpeg"} and head.startswith(b"\xff\xd8\xff"):
+                    is_valid = True
+                elif ext == ".png" and head.startswith(b"\x89PNG\r\n\x1a\n"):
+                    is_valid = True
+                elif ext == ".gif" and head.startswith((b"GIF87a", b"GIF89a")):
+                    is_valid = True
+                elif ext == ".webp" and head.startswith(b"RIFF") and b"WEBP" in head[:16]:
+                    is_valid = True
+                elif ext == ".bmp" and head.startswith(b"BM"):
+                    is_valid = True
+                elif ext == ".ico" and head.startswith(b"\x00\x00\x01\x00"):
+                    is_valid = True
+                elif ext == ".pdf" and head.startswith(b"%PDF"):
+                    is_valid = True
+
+                if is_valid:
+                    asset_lines.append(f"  - {rel}: [VALID {fmt} ASSET ({size:,} bytes)]")
+                else:
+                    # Check if model wrote plain text into the binary file
+                    try:
+                        text_preview = head.decode("utf-8", errors="strict").strip().replace("\n", " ")
+                        asset_lines.append(
+                            f"  - {rel}: [CORRUPT / FAKE ASSET - contains plain text ({size:,} bytes): "
+                            f"'{text_preview[:60]}' instead of valid {fmt} binary data]"
+                        )
+                    except UnicodeDecodeError:
+                        asset_lines.append(f"  - {rel}: [BINARY DATA ({size:,} bytes)]")
+
             except Exception as exc:
-                block = f"\n===== FILE: {path} =====\n[Could not read file: {exc}]\n"
+                asset_lines.append(f"  - {rel}: [ERROR READING ASSET: {exc}]")
 
-            if total_chars + len(block) > max_chars:
-                evidence.append("[Evidence truncated: workspace evidence character limit reached.]")
-                return "\n".join(evidence)
-            evidence.append(block)
-            total_chars += len(block)
+        asset_block = "\n".join(asset_lines)
+        evidence.append(asset_block)
+        total += len(asset_block)
 
-    return "\n".join(evidence) if evidence else "[NO RELEVANT WORKSPACE FILES FOUND]"
+    # --- Collect text file contents ---
+    for path, rel in text_file_paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read(max_file_chars)
+        except Exception as exc:
+            content = f"[Could not read file: {exc}]"
+
+        block = f"\n===== FILE: {rel} =====\n{content}\n"
+        if total + len(block) > max_chars:
+            evidence.append("\n[Evidence truncated: character limit reached.]")
+            break
+        evidence.append(block)
+        total += len(block)
+
+    return "\n".join(evidence)
 
 
-
-# 10. EVALUATOR
+# ============================================================
+# CRITERION NORMALIZER for robust evaluator output matching
 # ============================================================
 
 
-def validate_evaluator_output(evaluation, expected_criteria):
-    """Ensure evaluator returned each expected criterion exactly once."""
+def _normalize_criterion(text: str) -> str:
+    """Lowercase, collapse whitespace, strip punctuation for fuzzy matching."""
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s]", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+# ============================================================
+# EVALUATOR
+# ============================================================
+
+
+def validate_evaluator_output(
+    evaluation: EvaluationResult,
+    expected_criteria: list[str],
+) -> None:
+    """
+    Validate that the evaluator returned exactly one result per criterion.
+
+    Matching is done after text normalization to tolerate minor whitespace
+    or punctuation differences produced by the LLM, without accepting
+    structurally wrong or missing criterion evaluations.
+    """
     if not evaluation.results:
         raise ValueError("Evaluator returned an empty results list.")
 
     returned = [item.criterion for item in evaluation.results]
-    if len(returned) != len(set(returned)):
+    if len(returned) != len(set(_normalize_criterion(r) for r in returned)):
         raise ValueError("Evaluator returned duplicate criteria.")
 
-    expected_set = set(expected_criteria)
-    returned_set = set(returned)
-    missing = expected_set - returned_set
-    extra = returned_set - expected_set
+    if len(returned) != len(expected_criteria):
+        raise ValueError(
+            f"Expected {len(expected_criteria)} criteria results but got {len(returned)}."
+        )
+
+    expected_norm = {_normalize_criterion(c): c for c in expected_criteria}
+    returned_norm = {_normalize_criterion(r): r for r in returned}
+
+    missing = set(expected_norm.keys()) - set(returned_norm.keys())
+    extra   = set(returned_norm.keys()) - set(expected_norm.keys())
 
     if missing or extra:
         raise ValueError(
-            f"Evaluator criteria mismatch. Missing: {sorted(missing)}; "
-            f"unexpected: {sorted(extra)}. Copy every expected criterion exactly."
+            f"Criteria mismatch.\n"
+            f"  Missing: {sorted(expected_norm[k] for k in missing)}\n"
+            f"  Unexpected: {sorted(returned_norm[k] for k in extra)}\n"
+            f"Copy every expected criterion exactly."
         )
 
 
-def evaluate_agent(specification, project_plan):
-    stack = specification["stack"]
+def evaluate_agent(specification: dict, project_plan: dict):
+    """
+    Evaluate an agent's output against its criteria using workspace evidence.
+    Returns an EvaluationResult or None if no criteria are defined.
+    """
+    stack    = specification["stack"]
     criteria = stack.get("evaluation_criteria", [])
     if not criteria:
         print("[WARNING] No evaluation criteria found.")
         return None
 
-    prompt = PromptTemplate(
-        template="""
-You are an independent software quality evaluator.
-Evaluate the actual work in the workspace against this agent's responsibilities.
-
-APPROVED PROJECT PLAN (SOURCE OF TRUTH):
-{project_plan}
-
-AGENT ROLE:
-{role}
-
-AGENT ASSIGNED INPUT:
-{assigned_input}
-
-EXPECTED OUTPUT:
-{output}
-
-EVALUATION CRITERIA (return exactly one result for each, copying each criterion exactly):
-{criteria}
-
-ACTUAL WORKSPACE EVIDENCE:
-{workspace_evidence}
-
-Rules:
-1. Evaluate every criterion individually and return exactly one result per criterion.
-2. Copy each criterion exactly; do not rewrite it.
-3. Judge only concrete workspace evidence, not worker claims.
-4. If evidence is missing or insufficient, mark the criterion failed.
-5. Never invent files, code, test results, runtime behavior, or API responses.
-6. For failed criteria, provide a concrete fix_instruction. For passed criteria, use an empty fix_instruction.
-7. Evaluate only this agent's responsibilities.
-8. overall_passed is informational; the application calculates the final decision.
-
-{format_instructions}
-""",
-        input_variables=[
-            "project_plan", "role", "assigned_input", "output",
-            "criteria", "workspace_evidence", "format_instructions"
-        ],
+    prompt_text = (
+        "You are an independent software quality evaluator.\n"
+        "Evaluate the actual work in the workspace against this agent's criteria.\n\n"
+        "APPROVED PROJECT PLAN (SOURCE OF TRUTH):\n"
+        f"{format_project_plan(project_plan)}\n\n"
+        "AGENT ROLE:\n"
+        f"{specification['role']}\n\n"
+        "AGENT ASSIGNED INPUT:\n"
+        f"{stack['input']}\n\n"
+        "EXPECTED OUTPUT:\n"
+        f"{stack['output']}\n\n"
+        "EVALUATION CRITERIA (return exactly one result for each, "
+        "copying each criterion text exactly):\n"
+        f"{json.dumps(criteria, indent=2)}\n\n"
+        "ACTUAL WORKSPACE EVIDENCE:\n"
+        f"{get_workspace_evidence()}\n\n"
+        "RULES:\n"
+        "1. Evaluate every criterion individually.\n"
+        "2. Copy each criterion text exactly as supplied; do not rewrite it.\n"
+        "3. Judge only concrete workspace evidence, not worker claims.\n"
+        "4. If evidence is missing or insufficient, mark the criterion failed.\n"
+        "5. Never invent files, code, test results, or API responses.\n"
+        "6. For failed criteria, provide a concrete fix_instruction.\n"
+        "7. For passed criteria, set fix_instruction to an empty string.\n"
+        "8. overall_passed is informational; the application decides pass/fail.\n\n"
+        f"{JsonOutputParser(pydantic_object=EvaluationResult).get_format_instructions()}"
     )
 
     return generate_validated_output(
-        prompt,
-        {
-            "project_plan": format_project_plan(project_plan),
-            "role": specification["role"],
-            "assigned_input": stack["input"],
-            "output": stack["output"],
-            "criteria": json.dumps(criteria, indent=2),
-            "workspace_evidence": get_workspace_evidence(),
-        },
+        prompt_text,
         EvaluationResult,
         validator=lambda result: validate_evaluator_output(result, criteria),
         label=f"{specification['role']} evaluation",
     )
 
 
-
-# 11. DETERMINISTIC EVALUATION VALIDATION
+# ============================================================
+# DETERMINISTIC EVALUATION VALIDATION
 # ============================================================
 
 
-def validate_evaluation(evaluation, expected_criteria):
+def validate_evaluation(
+    evaluation: EvaluationResult | None,
+    expected_criteria: list[str],
+) -> dict:
+    """
+    Apply Python-level deterministic pass/fail logic.
+    Returns a dict with keys: passed, reason, failed_results.
+    """
     if evaluation is None:
-        return {"passed": False, "reason": "Evaluator returned no result.", "failed_results": []}
-
-    results = evaluation.results
-    if len(results) != len(expected_criteria):
         return {
             "passed": False,
-            "reason": f"Expected {len(expected_criteria)} results but evaluator returned {len(results)}.",
-            "failed_results": []
+            "reason": "Evaluator returned no result.",
+            "failed_results": [],
         }
 
-    returned = [result.criterion for result in results]
-    if len(returned) != len(set(returned)):
-        return {"passed": False, "reason": "Evaluator returned duplicate criteria.", "failed_results": []}
+    results  = evaluation.results
+    n_exp    = len(expected_criteria)
+    n_ret    = len(results)
 
-    expected_set = set(expected_criteria)
-    returned_set = set(returned)
-    missing = expected_set - returned_set
-    extra = returned_set - expected_set
+    if n_ret != n_exp:
+        return {
+            "passed": False,
+            "reason": f"Expected {n_exp} results but evaluator returned {n_ret}.",
+            "failed_results": [],
+        }
+
+    # Normalize returned criterion text to map back to expected criteria.
+    exp_norm_map = {_normalize_criterion(c): c for c in expected_criteria}
+    ret_norm     = [_normalize_criterion(r.criterion) for r in results]
+
+    missing = set(exp_norm_map.keys()) - set(ret_norm)
+    extra   = set(ret_norm) - set(exp_norm_map.keys())
     if missing or extra:
         return {
             "passed": False,
-            "reason": f"Criteria mismatch. Missing: {sorted(missing)}; unexpected: {sorted(extra)}",
-            "failed_results": []
+            "reason": (
+                f"Criteria mismatch. "
+                f"Missing: {sorted(exp_norm_map[k] for k in missing)}; "
+                f"unexpected: {sorted(r for r in extra)}"
+            ),
+            "failed_results": [],
         }
 
-    failed_results = [result for result in results if not result.passed]
+    failed_results = [r for r in results if not r.passed]
     if failed_results:
-        return {"passed": False, "reason": "One or more evaluation criteria failed.", "failed_results": failed_results}
+        return {
+            "passed": False,
+            "reason": "One or more evaluation criteria failed.",
+            "failed_results": failed_results,
+        }
+
     return {"passed": True, "reason": "All evaluation criteria passed.", "failed_results": []}
 
 
-
-# 12. BUILD REPAIR FEEDBACK
+# ============================================================
+# REPAIR FEEDBACK BUILDER
 # ============================================================
 
 
-def build_repair_feedback(agent, project_plan, validation, attempt):
-    feedback = [
-        f"""REPAIR ATTEMPT {attempt}
+def build_repair_feedback(
+    agent: dict,
+    project_plan: dict,
+    validation: dict,
+    attempt: int,
+) -> str:
+    stack    = agent["stack"]
+    failures = "\n".join(
+        f"\n--- FAILURE {i} ---\n"
+        f"CRITERION: {r.criterion}\n"
+        f"EVIDENCE: {r.evidence}\n"
+        f"REASON: {r.reason}\n"
+        f"REPAIR DIRECTION: {r.fix_instruction}"
+        for i, r in enumerate(validation.get("failed_results", []), start=1)
+    )
 
-The previous implementation did not satisfy all required criteria.
-Repair YOUR existing implementation; do not restart the project.
-Inspect the workspace first, preserve working functionality, and change only what is necessary.
-
-APPROVED PROJECT PLAN (SOURCE OF TRUTH):
-{format_project_plan(project_plan)}
-
-YOUR ROLE:
-{agent['role']}
-
-YOUR ASSIGNED INPUT:
-{agent['stack']['input']}
-
-YOUR EXPECTED OUTPUT:
-{agent['stack']['output']}
-
-FAILED CRITERIA:
-"""
-    ]
-
-    for index, result in enumerate(validation.get("failed_results", []), start=1):
-        feedback.append(
-            f"""
---- FAILURE {index} ---
-CRITERION: {result.criterion}
-EVIDENCE: {result.evidence}
-REASON: {result.reason}
-REPAIR DIRECTION: {result.fix_instruction}
-"""
-        )
-
-    feedback.append("""
-REPAIR INSTRUCTIONS:
-1. Inspect the current workspace before changing anything.
-2. Identify the actual cause of each failure.
-3. Repair the existing implementation using your tools.
-4. Do not remove functionality that already works.
-5. Inspect modified files and verify the failed criteria again.
-6. Stay within your assigned responsibilities and the approved plan.
-7. Never claim a repair succeeded unless you performed and verified it.
-""")
-    return "\n".join(feedback)
-
-
-
-# 13. RUN WORKER
-# ============================================================
-
-
-def run_worker(
-    agent,
-    message
-):
-
-    print(
-        "\n========== WORKER EXECUTION =========="
+    return (
+        f"REPAIR ATTEMPT {attempt}\n\n"
+        "The previous implementation did not satisfy all required criteria.\n"
+        "Repair YOUR existing implementation; do not restart the project.\n"
+        "Inspect the workspace first, preserve working functionality, and "
+        "change only what is necessary.\n\n"
+        f"APPROVED PROJECT PLAN (SOURCE OF TRUTH):\n{format_project_plan(project_plan)}\n\n"
+        f"YOUR ROLE:\n{agent['role']}\n\n"
+        f"YOUR ASSIGNED INPUT:\n{stack['input']}\n\n"
+        f"YOUR EXPECTED OUTPUT:\n{stack['output']}\n\n"
+        f"FAILED CRITERIA:\n{failures}\n\n"
+        "REPAIR INSTRUCTIONS:\n"
+        "1. Inspect the current workspace before changing anything.\n"
+        "2. Identify the actual cause of each failure.\n"
+        "3. Repair the existing implementation using your tools.\n"
+        "4. Do not remove functionality that already works.\n"
+        "5. Inspect modified files and verify the failed criteria again.\n"
+        "6. Stay within your assigned responsibilities and the approved plan.\n"
+        "7. Never claim a repair succeeded unless you performed and verified it.\n"
     )
 
 
-    result = agent["agent"].invoke({
+# ============================================================
+# WORKER RUNNER
+# ============================================================
 
-        "messages": [
 
-            HumanMessage(
-                content=message
-            )
+def build_initial_worker_message(agent: dict, project_plan: dict) -> str:
+    stack = agent["stack"]
+    return (
+        "You are beginning your assigned work.\n\n"
+        f"APPROVED PROJECT PLAN (SOURCE OF TRUTH):\n{format_project_plan(project_plan)}\n\n"
+        f"YOUR ROLE:\n{agent['role']}\n\n"
+        f"YOUR ASSIGNED RESPONSIBILITIES:\n{stack['input']}\n\n"
+        f"EXPECTED OUTPUT:\n{stack['output']}\n\n"
+        f"YOUR EVALUATION CRITERIA:\n"
+        f"{json.dumps(stack.get('evaluation_criteria', []), indent=2)}\n\n"
+        "Complete only your assigned responsibilities. Follow the approved technology "
+        "stack, features, tasks, dependencies, and deliverables. Inspect the workspace "
+        "before making changes, create or modify the actual required artifacts, and "
+        "verify your work with your available tools. Do not invent requirements or claim "
+        "unperformed work."
+    )
 
-        ]
-    })
 
+def run_worker(agent: dict, message: str) -> dict:
+    """Invoke the agent graph with rate-limit and recursion-limit protections."""
+    from langgraph.errors import GraphRecursionError
+
+    print("\n========== WORKER EXECUTION ==========")
+    try:
+        result = agent["agent"].invoke(
+            {
+                "messages":           [HumanMessage(content=message)],
+                "tool_call_count":    0,
+                "last_tool_call_key": "",
+                "npm_install_count":  0,
+            },
+            config={"recursion_limit": MAX_WORKER_STEPS},
+        )
+    except GraphRecursionError:
+        print(
+            f"\n[{agent['role']}] Recursion limit ({MAX_WORKER_STEPS}) reached. "
+            "Proceeding to evaluation with current workspace state."
+        )
+        result = {"messages": []}
 
     agent["result"] = result
-
-
     return result
 
 
 # ============================================================
-# 14. COMPLETE EVALUATION + REPAIR LOOP
+# EVALUATION + REPAIR LOOP
 # ============================================================
 
 
-def build_initial_worker_message(agent, project_plan):
-    stack = agent["stack"]
-    return f"""You are beginning your assigned work.
-
-APPROVED PROJECT PLAN (SOURCE OF TRUTH):
-{format_project_plan(project_plan)}
-
-YOUR ROLE:
-{agent['role']}
-
-YOUR ASSIGNED RESPONSIBILITIES:
-{stack['input']}
-
-EXPECTED OUTPUT:
-{stack['output']}
-
-YOUR EVALUATION CRITERIA:
-{json.dumps(stack.get('evaluation_criteria', []), indent=2)}
-
-Complete only your assigned responsibilities. Follow the approved technology stack,
-features, tasks, dependencies, and deliverables. Inspect the workspace before making
-changes, create or modify the actual required artifacts, and verify your work with
-your available tools. Do not invent requirements or claim unperformed work.
-"""
-
-
-def run_evaluation_loop(agent, project_plan, max_attempts=MAX_REPAIR_ATTEMPTS):
+def run_evaluation_loop(
+    agent: dict,
+    project_plan: dict,
+    max_attempts: int = MAX_REPAIR_ATTEMPTS,
+) -> dict:
     project_plan = normalize_project_plan(project_plan)
-    print("\n" + "=" * 70)
-    print(f"STARTING WORKER LOOP: {agent['role']}")
-    print("=" * 70)
+    sep = "=" * 70
+    print(f"\n{sep}\nSTARTING WORKER LOOP: {agent['role']}\n{sep}")
 
     run_worker(agent, build_initial_worker_message(agent, project_plan))
 
     for attempt in range(1, max_attempts + 1):
-        print("\n" + "=" * 70)
-        print(f"EVALUATION ATTEMPT {attempt}/{max_attempts}")
-        print("=" * 70)
+        print(f"\n{sep}\nEVALUATION ATTEMPT {attempt}/{max_attempts}\n{sep}")
 
         evaluation = evaluate_agent(agent, project_plan)
         agent["evaluation"] = evaluation
-        validation = validate_evaluation(evaluation, agent["stack"].get("evaluation_criteria", []))
+
+        validation = validate_evaluation(
+            evaluation,
+            agent["stack"].get("evaluation_criteria", []),
+        )
         agent["validation"] = validation
 
+        # Print results
         print("\n========== EVALUATION RESULTS ==========")
         if evaluation:
             for result in evaluation.results:
@@ -1044,37 +1096,113 @@ def run_evaluation_loop(agent, project_plan, max_attempts=MAX_REPAIR_ATTEMPTS):
         if validation["passed"]:
             print("\n[PASS] Agent passed all evaluation criteria.")
             agent["final_status"] = "passed"
-            agent["attempts"] = attempt
+            agent["attempts"]     = attempt
             return agent
 
         print("\n[FAIL] Agent did not pass evaluation.")
         if attempt >= max_attempts:
             print("Maximum repair attempts reached.")
             agent["final_status"] = "failed"
-            agent["attempts"] = attempt
+            agent["attempts"]     = attempt
             return agent
 
-        repair_feedback = build_repair_feedback(agent, project_plan, validation, attempt + 1)
+        repair_feedback      = build_repair_feedback(agent, project_plan, validation, attempt + 1)
         agent["repair_feedback"] = repair_feedback
         print("\n========== REPAIR WORKER ==========")
         run_worker(agent, repair_feedback)
 
     agent["final_status"] = "failed"
-    agent["attempts"] = max_attempts
+    agent["attempts"]     = max_attempts
     return agent
 
 
-
-# 15. BUILD COMPLETE WORKFORCE
+# ============================================================
+# TOPOLOGICAL SORT (task-dependency ordering)
 # ============================================================
 
 
-def full_community(project_plan, available_tools):
-    project_plan = normalize_project_plan(project_plan)
+def topological_sort_tasks(tasks: list[dict]) -> list[str]:
+    """
+    Return task IDs sorted by their dependency graph (Kahn's algorithm).
+    Tasks with no dependencies come first.  Circular dependencies are
+    already rejected by the planner, so none are expected here.
+    """
+    id_to_deps: dict[str, list[str]] = {
+        t["task_id"]: list(t.get("dependencies", []))
+        for t in tasks
+    }
+    in_degree: dict[str, int] = {tid: 0 for tid in id_to_deps}
+    for deps in id_to_deps.values():
+        for dep in deps:
+            if dep in in_degree:
+                in_degree[dep] = in_degree.get(dep, 0)  # ensure key exists
+    # Build reverse: dep → dependents
+    dependents: dict[str, list[str]] = {tid: [] for tid in id_to_deps}
+    for tid, deps in id_to_deps.items():
+        for dep in deps:
+            if dep in dependents:
+                dependents[dep].append(tid)
+            in_degree[tid] = in_degree.get(tid, 0) + 0  # already counted below
+
+    # Recount in-degrees correctly.
+    in_degree = {tid: 0 for tid in id_to_deps}
+    for tid, deps in id_to_deps.items():
+        for dep in deps:
+            in_degree[tid] += 1
+
+    queue  = [tid for tid, deg in in_degree.items() if deg == 0]
+    sorted_ids: list[str] = []
+
+    while queue:
+        queue.sort()          # deterministic ordering among same-level tasks
+        node = queue.pop(0)
+        sorted_ids.append(node)
+        for dependent in dependents.get(node, []):
+            in_degree[dependent] -= 1
+            if in_degree[dependent] == 0:
+                queue.append(dependent)
+
+    # Any task not in the sorted list (shouldn't happen post-planner validation)
+    # is appended at the end.
+    remaining = [tid for tid in id_to_deps if tid not in sorted_ids]
+    return sorted_ids + remaining
+
+
+def order_agents_by_task_dependencies(
+    agents: list[dict],
+    project_plan: dict,
+) -> list[dict]:
+    """
+    Return agents ordered so that agents whose task_ids appear earlier in
+    the topological sort run before agents whose tasks depend on them.
+
+    Agents with no task_ids (or unrecognized IDs) are placed last.
+    """
+    tasks         = project_plan.get("tasks", [])
+    sorted_task_ids = topological_sort_tasks(tasks)
+    task_rank     = {tid: rank for rank, tid in enumerate(sorted_task_ids)}
+
+    def agent_min_rank(agent: dict) -> int:
+        stack    = agent.get("stack", {})
+        task_ids = stack.get("task_ids", [])
+        if not task_ids:
+            return len(sorted_task_ids)  # place last
+        return min(task_rank.get(tid, len(sorted_task_ids)) for tid in task_ids)
+
+    return sorted(agents, key=agent_min_rank)
+
+
+# ============================================================
+# BUILD COMPLETE WORKFORCE
+# ============================================================
+
+
+def full_community(project_plan: dict, available_tools: list) -> list[dict]:
+    project_plan     = normalize_project_plan(project_plan)
     tool_descriptions = get_tool_descriptions()
 
     roles_result = roles_generator(project_plan, tool_descriptions)
-    role_names = roles_result["roles"]
+    role_names   = roles_result["roles"]
 
     if not role_names:
         raise ValueError("The workforce architect returned no roles for the approved plan.")
@@ -1086,15 +1214,15 @@ def full_community(project_plan, available_tools):
     agents = []
     for role in role_names:
         print(f"\nGenerating specification for: {role}")
-        stack = agent_stack_generator(role, project_plan, tool_descriptions)
+        stack       = agent_stack_generator(role, project_plan, tool_descriptions)
         agent_graph = agent_builder(stack)
         agents.append({"role": role, "stack": stack, "agent": agent_graph})
 
     return agents
 
 
-
-# 16. RUN PLANNER, GET APPROVAL, THEN BUILD WORKFORCE
+# ============================================================
+# ENTRY POINT
 # ============================================================
 
 
@@ -1109,36 +1237,30 @@ if __name__ == "__main__":
         print("\nProject planning was cancelled. No workforce was created.")
         raise SystemExit(0)
 
-    # Convert once; from this point onward the approved plan is the source of truth.
     project_plan = normalize_project_plan(approved_plan)
 
-    print("\n" + "=" * 70)
-    print("APPROVED PROJECT PLAN PASSED TO WORKFORCE")
-    print("=" * 70)
+    sep = "=" * 70
+    print(f"\n{sep}\nAPPROVED PROJECT PLAN PASSED TO WORKFORCE\n{sep}")
     print(format_project_plan(project_plan))
 
     agents = full_community(project_plan, available_tools)
 
-    print("\n" + "=" * 70)
-    print("WORKFORCE GENERATED")
-    print("=" * 70)
+    # Order agents according to the ProjectPlan task dependency graph.
+    agents = order_agents_by_task_dependencies(agents, project_plan)
+
+    print(f"\n{sep}\nWORKFORCE GENERATED ({len(agents)} agents, dependency-ordered)\n{sep}")
+    for agent in agents:
+        print(f"\nROLE:  {agent['role']}")
+        print(f"TASKS: {agent['stack'].get('task_ids', [])}")
+        print(f"TOOLS: {agent['stack']['tools']}")
+        print(f"INPUT: {agent['stack']['input'][:120]}...")
 
     for agent in agents:
-        print("\n" + "=" * 70)
-        print("ROLE:", agent["role"])
-        print("TOOLS:", agent["stack"]["tools"])
-        print("ASSIGNED INPUT:", agent["stack"]["input"])
-        print("EXPECTED OUTPUT:", agent["stack"]["output"])
-        print("EVALUATION CRITERIA:")
-        for criterion in agent["stack"]["evaluation_criteria"]:
-            print(" -", criterion)
-
+        print(f"\n{sep}")
         run_evaluation_loop(agent, project_plan, max_attempts=MAX_REPAIR_ATTEMPTS)
-
-        print("\n" + "=" * 70)
-        if agent.get("final_status") == "passed":
-            print(f"[PASS] {agent['role']} completed its assigned work.")
-        else:
-            print(f"[FAIL] {agent['role']} could not pass evaluation.")
-        print("Attempts:", agent.get("attempts", 0))
-        print("=" * 70)
+        print(f"\n{sep}")
+        status = agent.get("final_status", "unknown")
+        icon   = "[PASS]" if status == "passed" else "[FAIL]"
+        print(f"{icon} {agent['role']} — status: {status.upper()}")
+        print(f"Attempts: {agent.get('attempts', 0)}")
+        print(sep)
