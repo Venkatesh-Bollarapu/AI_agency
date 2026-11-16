@@ -8,20 +8,27 @@ from langchain_core.output_parsers import JsonOutputParser
 import json
 import re
 
-from config import PLANNER_MODEL, MAX_GENERATION_ATTEMPTS
-from rate_limiter import invoke_with_rate_limit_retry
+from config import PLANNER_MODEL, MAX_GENERATION_ATTEMPTS, get_llm_model
+from rate_limiter import invoke_with_rate_limit_retry, print_token_summary
 
 
 # ============================================================
 # 1. MODEL
 # Uses PLANNER_MODEL from config (overridable via PLANNER_MODEL env var).
+# Supports Google Gemini (e.g. gemini-3.8-flash, gemini-2.5-flash) and Groq.
 # ============================================================
 
-planner = ChatGroq(
-    model=PLANNER_MODEL,
-    temperature=0,
-    max_tokens=4096,
-)
+def get_planner():
+    import os
+    import config
+    model_name = os.getenv("PLANNER_MODEL", config.PLANNER_MODEL)
+    return get_llm_model(
+        model_name,
+        temperature=0,
+        max_tokens=4096,
+    )
+
+planner = get_planner()
 
 
 # ============================================================
@@ -495,7 +502,8 @@ def _invoke_planner_chain(prompt_template, input_values, parser, label):
     """
     formatted_prompt = prompt_template.format(**input_values)
     messages = [HumanMessage(content=formatted_prompt)]
-    response = invoke_with_rate_limit_retry(planner, messages, label=label)
+    active_planner = get_planner()
+    response = invoke_with_rate_limit_retry(active_planner, messages, label=label)
     raw_text = response.content if isinstance(response.content, str) else str(response.content)
     return parser.parse(raw_text)
 
@@ -1030,6 +1038,9 @@ def main(description=None):
 
 if __name__ == "__main__":
     approved_plan = main()
+
+    print("\n" + "=" * 55 + "\nPLANNING TOKEN USAGE SUMMARY\n" + "=" * 55)
+    print_token_summary()
 
     if approved_plan is not None:
         # Full structured plan is available here.
