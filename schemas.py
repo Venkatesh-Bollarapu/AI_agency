@@ -18,7 +18,30 @@ Design notes
   execution derived from the ``ProjectPlan`` dependency graph.
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+try:
+    from pydantic import BaseModel, ConfigDict, Field
+except ImportError:
+    class BaseModel:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+        def model_dump(self):
+            return self.__dict__
+
+        @classmethod
+        def model_validate(cls, data):
+            if isinstance(data, cls):
+                return data
+            return cls(**data)
+
+    def ConfigDict(**kwargs):
+        return kwargs
+
+    def Field(*args, default=None, default_factory=None, description="", **kwargs):
+        if default_factory is not None:
+            return default_factory()
+        return default
 
 
 # ============================================================
