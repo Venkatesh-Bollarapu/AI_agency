@@ -5,3 +5,7 @@ langgraph
 pydantic
 python-dotenv
 groq
+streamlit
+pillow
+langchain-google-genai
+google-generativeai
