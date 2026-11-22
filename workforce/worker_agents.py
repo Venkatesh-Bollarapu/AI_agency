@@ -1,38 +1,132 @@
-"""
-workforce/worker_agents.py
-==========================
-Legacy workforce module kept for backward compatibility.
-
-All shared Pydantic schemas are now imported from schemas.py (the
-single source of truth). The main orchestration entry point is main.py.
-
-This file delegates to main.py's helpers so that any code that imports
-from this module still works correctly.
-"""
-
 from typing import TypedDict, Annotated
 import os
 import json
 
 from langchain_groq import ChatGroq
+from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import (
+    HumanMessage,
+    SystemMessage
+)
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.graph.message import add_messages
 
-# Import canonical schemas from the single source of truth.
-from schemas import Role, ListRoles, CriterionResult, EvaluationResult
+from pydantic import BaseModel, Field
 
 from tools import tools
 from architecture.architecture_plan import main as planner_main
-from config import MAX_REPAIR_ATTEMPTS, WORKER_MODEL
-from rate_limiter import invoke_with_rate_limit_retry
 
 from dotenv import load_dotenv
 
+
 load_dotenv()
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+MAX_REPAIR_ATTEMPTS = 3
+
+
+# ============================================================
+# 1. SCHEMAS
+# ============================================================
+
+
+class Role(BaseModel):
+
+    role: str = Field(
+        description="Short and specific name of the agent role"
+    )
+
+    input: str = Field(
+        description="What information or requirements this agent receives"
+    )
+
+    output: str = Field(
+        description=(
+            "The actual work product this agent must produce or modify. "
+            "The output must describe the completed artifact, files, code, "
+            "configuration, API, tests, or other deliverable."
+        )
+    )
+
+    tools: list[str] = Field(
+        description=(
+            "Exact names of tools this agent needs to perform its work. "
+            "Use only tools from the available tools list."
+        )
+    )
+
+    evaluation_criteria: list[str] = Field(
+        description=(
+            "Specific, observable criteria that must be satisfied for "
+            "this agent's work to be considered successful."
+        )
+    )
+
+    system_prompt: str = Field(
+        description=(
+            "Complete operational instructions for the agent. "
+            "The instructions must be consistent with the selected tools "
+            "and evaluation criteria."
+        )
+    )
+
+
+class ListRoles(BaseModel):
+
+    roles: list[str] = Field(
+        description="List of minimum roles required to accomplish the task"
+    )
+
+
+class CriterionResult(BaseModel):
+
+    criterion: str = Field(
+        description=(
+            "The EXACT evaluation criterion being checked. "
+            "It must match the provided criterion exactly."
+        )
+    )
+
+    passed: bool = Field(
+        description="Whether this criterion is satisfied"
+    )
+
+    evidence: str = Field(
+        description="Concrete evidence used to evaluate the criterion"
+    )
+
+    reason: str = Field(
+        description="Explanation of why the criterion passed or failed"
+    )
+
+    fix_instruction: str = Field(
+        description=(
+            "If the criterion failed, provide a concrete instruction "
+            "describing what the worker should inspect or repair. "
+            "If passed, return an empty string."
+        )
+    )
+
+
+class EvaluationResult(BaseModel):
+
+    results: list[CriterionResult] = Field(
+        description="Exactly one result for every evaluation criterion"
+    )
+
+    overall_passed: bool = Field(
+        description=(
+            "This field is informational only. The application will "
+            "calculate the final pass/fail decision itself."
+        )
+    )
 
 
 # ============================================================
@@ -40,18 +134,12 @@ load_dotenv()
 # ============================================================
 
 
-model = ChatGroq(
-    model=WORKER_MODEL,
-    temperature=0,
-    max_tokens=4096
-)
+from model_requests import make_chat_model
+
+model = make_chat_model("worker", max_tokens=4096)
 
 
-agent_model = ChatGroq(
-    model=WORKER_MODEL,
-    temperature=0,
-    max_tokens=4096
-)
+agent_model = make_chat_model("worker", max_tokens=4096)
 
 
 # ============================================================
@@ -130,13 +218,10 @@ Rules:
     )
 
     chain = prompt | model | parser
-    formatted = prompt.format(
-        project_plan=plan_text,
-        available_tools=json.dumps(available_tools, indent=2)
-    )
-    from langchain_core.messages import HumanMessage
-    response = invoke_with_rate_limit_retry(model, [HumanMessage(content=formatted)], label="Workforce roles")
-    return parser.parse(response.content)
+    return chain.invoke({
+        "project_plan": plan_text,
+        "available_tools": json.dumps(available_tools, indent=2)
+    })
 
 
 
@@ -186,14 +271,12 @@ RULES:
         partial_variables={"format_instructions": parser.get_format_instructions()}
     )
 
-    formatted = prompt.format(
-        project_plan=plan_text,
-        role=role,
-        available_tools=json.dumps(available_tools, indent=2)
-    )
-    from langchain_core.messages import HumanMessage as HM
-    response = invoke_with_rate_limit_retry(model, [HM(content=formatted)], label=f"{role} spec")
-    result = parser.parse(response.content)
+    chain = prompt | model | parser
+    result = chain.invoke({
+        "project_plan": plan_text,
+        "role": role,
+        "available_tools": json.dumps(available_tools, indent=2)
+    })
     return result
 
 
@@ -339,8 +422,8 @@ IMPORTANT WORKING RULES:
             )
         ] + messages
 
-        response = invoke_with_rate_limit_retry(
-            worker_model, messages_with_system, label="Worker model"
+        response = worker_model.invoke(
+            messages_with_system
         )
 
         print("\n========== MODEL RESPONSE ==========")
@@ -501,17 +584,15 @@ Rules:
         input_variables=["project_plan", "role", "assigned_input", "output", "criteria", "workspace_evidence"],
         partial_variables={"format_instructions": parser.get_format_instructions()}
     )
-    formatted = prompt.format(
-        project_plan=format_project_plan(project_plan),
-        role=specification["role"],
-        assigned_input=stack["input"],
-        output=stack["output"],
-        criteria=json.dumps(criteria, indent=2),
-        workspace_evidence=get_workspace_evidence()
-    )
-    from langchain_core.messages import HumanMessage as HM
-    response = invoke_with_rate_limit_retry(model, [HM(content=formatted)], label=f"{specification['role']} eval")
-    return parser.parse(response.content)
+    chain = prompt | model | parser
+    return chain.invoke({
+        "project_plan": format_project_plan(project_plan),
+        "role": specification["role"],
+        "assigned_input": stack["input"],
+        "output": stack["output"],
+        "criteria": json.dumps(criteria, indent=2),
+        "workspace_evidence": get_workspace_evidence()
+    })
 
 
 
