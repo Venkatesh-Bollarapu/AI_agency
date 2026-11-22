@@ -1,34 +1,24 @@
 from architecture.project_schema import ProjectPlan
 from langchain_groq import ChatGroq
-from langchain_core.messages import HumanMessage
-from langchain_core.prompts import PromptTemplate
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from langchain_core.exceptions import OutputParserException
+import config  # Load the project environment before creating the model.
+import events as ev
+from model_requests import invoke_with_rate_limit_retry, json_only_response, make_chat_model
+from langchain_core.runnables import RunnableLambda
+from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 import json
 import re
 
-from config import PLANNER_MODEL, MAX_GENERATION_ATTEMPTS, get_llm_model
-from rate_limiter import invoke_with_rate_limit_retry, print_token_summary
+
 
 
 # ============================================================
 # 1. MODEL
-# Uses PLANNER_MODEL from config (overridable via PLANNER_MODEL env var).
-# Supports Google Gemini (e.g. gemini-3.8-flash, gemini-2.5-flash) and Groq.
 # ============================================================
 
-def get_planner():
-    import os
-    import config
-    model_name = os.getenv("PLANNER_MODEL", config.PLANNER_MODEL)
-    return get_llm_model(
-        model_name,
-        temperature=0,
-        max_tokens=4096,
-    )
-
-planner = get_planner()
+planner = make_chat_model("planner", max_tokens=3500, timeout=45)
 
 
 # ============================================================
@@ -36,9 +26,6 @@ planner = get_planner()
 # ============================================================
 
 class FollowUpQuestions(BaseModel):
-
-    model_config = ConfigDict(extra="forbid")
-
     follow_up: bool = Field(
         description="Whether follow-up questions are required"
     )
@@ -214,6 +201,11 @@ This is a NEW project that must work independently.
 - A database is justified when the confirmed features need data
   to persist across sessions or users; do not add one just because
   the project is related to a business domain.
+- When a database is needed and the user did not name one, use SQLite
+  (file-based, zero setup). Never require PostgreSQL, MySQL, Docker,
+  or paid/external services (e.g. Stripe live keys) unless the user asked.
+- Keep the scope to what the user asked for; do not add authentication,
+  payments, or admin panels unless requested.
 - Do not infer a complete workflow (such as cart, order placement,
   checkout, and payment) from a request for a homepage or a single
   feature such as login.
@@ -483,40 +475,21 @@ Output format:
 )
 
 
-
-# Chains are kept as prompt | parser pairs only.
-# The LLM invocation is handled explicitly via invoke_with_rate_limit_retry
-# so that all Groq rate-limit errors are caught and retried uniformly.
-followup_prompt_template = prompt1
-plan_prompt_template = prompt2
-correction_prompt_template = correction_prompt
-
-
-def _invoke_planner_chain(prompt_template, input_values, parser, label):
-    """
-    Format a prompt, invoke the planner with rate-limit handling,
-    and parse the output.  Returns the parsed dict/value.
-
-    ``format_instructions`` is baked into prompt_template via
-    partial_variables and must NOT be included in input_values.
-    """
-    formatted_prompt = prompt_template.format(**input_values)
-    messages = [HumanMessage(content=formatted_prompt)]
-    active_planner = get_planner()
-    response = invoke_with_rate_limit_retry(active_planner, messages, label=label)
-    raw_text = response.content if isinstance(response.content, str) else str(response.content)
-    return parser.parse(raw_text)
+planner_request = RunnableLambda(
+    lambda prompt: json_only_response(
+        invoke_with_rate_limit_retry(planner, prompt.to_messages(), label="Planner")
+    )
+)
+followup_chain = prompt1 | planner_request | followup_parser
+plan_chain = prompt2 | planner_request | plan_parser
+correction_chain = correction_prompt | planner_request | plan_parser
 
 
 def get_follow_up_questions(description):
     """Return no more than two concise, scope-critical questions."""
-    input_values = {
-        "project_description": description,
-    }
-    raw_result = _invoke_planner_chain(
-        followup_prompt_template, input_values, followup_parser,
-        label="Follow-up questions"
-    )
+    raw_result = followup_chain.invoke({
+        "project_description": description
+    })
 
     result = FollowUpQuestions.model_validate(raw_result)
 
@@ -544,9 +517,9 @@ def generate_plan(
     qa,
     previous_plan=None,
     change_request="None",
-    max_attempts=MAX_GENERATION_ATTEMPTS
+    max_attempts=3
 ):
-    """Generate a plan; use a compact correction prompt for validation retries."""
+    """Generate a plan; use a compact prompt for validation corrections."""
     previous_attempt = "No previous generation attempt."
     validation_feedback = "No validation errors. Generate the plan normally."
 
@@ -562,8 +535,8 @@ def generate_plan(
     for attempt in range(1, max_attempts + 1):
         try:
             if attempt == 1:
-                # First attempt uses the full detailed planning prompt.
-                input_values = {
+                # First attempt retains the existing, detailed planning prompt.
+                result = plan_chain.invoke({
                     "project_description": description,
                     "follow_up_qa": follow_up_qa,
                     "previous_plan": previous_plan_json,
@@ -571,28 +544,20 @@ def generate_plan(
                     "previous_attempt": "No previous generation attempt.",
                     "validation_feedback": (
                         "No validation errors. Generate the plan normally."
-                    ),
-                }
-                result = _invoke_planner_chain(
-                    plan_prompt_template, input_values, plan_parser,
-                    label=f"Plan generation attempt {attempt}"
-                )
+                    )
+                })
+
             else:
-                # Correction attempts: do NOT resend the full planning prompt
-                # or the previous approved plan. The previous_attempt already
-                # contains the full generated plan. Only send the error and ask
-                # for a targeted fix to keep token counts low.
-                input_values = {
+                # Do not resend the full planning prompt and previous plan.
+                # The previous generated plan already contains the current
+                # project details, including the earlier plan during revisions.
+                result = correction_chain.invoke({
                     "project_description": description,
                     "follow_up_qa": follow_up_qa,
                     "change_request": change_request,
                     "previous_attempt": previous_attempt,
-                    "validation_feedback": validation_feedback,
-                }
-                result = _invoke_planner_chain(
-                    correction_prompt_template, input_values, plan_parser,
-                    label=f"Plan correction attempt {attempt}"
-                )
+                    "validation_feedback": validation_feedback
+                })
 
             previous_attempt = json.dumps(
                 result,
@@ -616,7 +581,7 @@ def generate_plan(
                     ),
                     "message": item.get("msg", "Invalid value"),
                     "type": item.get("type", "validation_error")
-                }
+                } 
                 for item in error.errors()
             ]
 
@@ -837,7 +802,15 @@ def main(description=None):
     # STEP 1: CHECK WHETHER CLARIFICATION IS NEEDED
     # --------------------------------------------------------
 
+    ev.set_context(agent="Planner")
+    ev.stage("planning", "Planning the project")
+    ev.emit("agent_started", "Analyzing your requirements", status="working",
+            task="Analyze requirements")
     questions = get_follow_up_questions(description)
+    ev.emit("requirements_analyzed",
+            f"Requirements analyzed: {len(questions)} clarifying question(s)" if questions
+            else "Requirements analyzed: no clarification needed", status="ok",
+            questions=questions)
 
     qa = {}
 
@@ -852,8 +825,9 @@ def main(description=None):
         )
 
         for question in questions:
-            answer = input(
-                f"{question}\nYour answer (or skip): "
+            answer = ev.ask(
+                f"{question}\nYour answer (or skip): ",
+                kind="question", options=["skip"], context={"question": question},
             ).strip()
 
             if not answer or answer.lower() == "skip":
@@ -870,6 +844,8 @@ def main(description=None):
     # --------------------------------------------------------
 
     print("\nGenerating project plan...")
+    ev.emit("task_started", "Creating the development plan", status="working",
+            task="Create development plan")
 
     current_plan = generate_plan(
         description=description,
@@ -902,6 +878,8 @@ def main(description=None):
         )
 
         display_plan(current_plan)
+        ev.emit("plan_generated", f"Development plan v{current_version} generated", status="ok",
+                version=current_version, plan=current_plan.model_dump())
 
         print("\nDo you approve this plan?")
         print("Enter 'approve' to continue.")
@@ -913,8 +891,9 @@ def main(description=None):
         )
         print("Enter 'cancel' to stop planning.")
 
-        user_input = input(
-            "\nYour response: "
+        user_input = ev.ask(
+            "\nYour response: ", kind="plan_approval",
+            options=["approve", "history", "cancel"], context={"version": current_version},
         ).strip()
 
         normalized_input = user_input.lower()
@@ -930,6 +909,9 @@ def main(description=None):
         ]:
             print("\nProject plan approved!")
             print("Ready to generate the workforce.")
+            ev.emit("plan_approved", f"Plan v{current_version} approved", status="ok",
+                    version=current_version, plan=current_plan.model_dump())
+            ev.emit("agent_finished", "Planning complete", status="completed")
 
             # Return the complete structured plan for Master Agent.
             return current_plan
@@ -944,6 +926,8 @@ def main(description=None):
             "cancel"
         ]:
             print("\nPlanning cancelled.")
+            ev.emit("run_finished", "Planning was cancelled by the user. Nothing was built.",
+                    status="cancelled", final_status="cancelled")
             return None
 
         # ----------------------------------------------------
@@ -1005,6 +989,8 @@ def main(description=None):
         # ----------------------------------------------------
 
         print("\nRevising your project plan...")
+        ev.emit("task_started", "Revising the plan with your changes", status="working",
+                task="Revise development plan", change_request=user_input)
 
         previous_version = current_version
 
@@ -1038,9 +1024,6 @@ def main(description=None):
 
 if __name__ == "__main__":
     approved_plan = main()
-
-    print("\n" + "=" * 55 + "\nPLANNING TOKEN USAGE SUMMARY\n" + "=" * 55)
-    print_token_summary()
 
     if approved_plan is not None:
         # Full structured plan is available here.
