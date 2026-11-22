@@ -45,3 +45,15 @@ dist/
 *.egg-info/
 important/
 .cph/
+
+# Dashboard (Node)
+node_modules/
+dashboard/dist/
+
+# Run history and QA output written by the dashboard
+runs/
+.qa/
+
+# Local-only files
+desktop.ini
+.ui_notes.txt
