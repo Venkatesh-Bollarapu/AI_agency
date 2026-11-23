@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink-950: #07080d;
+  --color-ink-900: #0b0d14;
+  --color-ink-850: #10131c;
+  --color-ink-800: #151925;
+  --color-ink-700: #1e2333;
+  --color-ink-600: #2a3046;
+  --color-ink-500: #3b4360;
+  --color-ink-400: #6b7394;
+  --color-ink-300: #9aa1bd;
+  --color-ink-200: #c9cde0;
+  --color-ink-100: #e7e9f3;
+  --color-brand-500: #7c6cff;
+  --color-brand-400: #9a8dff;
+  --color-brand-300: #b9b0ff;
+  --color-cyanx-400: #22d3ee;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  --animate-pulse-soft: pulse-soft 1.6s ease-in-out infinite;
+  --animate-slide: slide 1.3s ease-in-out infinite;
+  --animate-in: fade-in .25s ease-out;
+}
+
+@keyframes pulse-soft { 50% { opacity: .35 } }
+@keyframes slide { 0% { transform: translateX(-100%) } 100% { transform: translateX(300%) } }
+@keyframes fade-in { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: none } }
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-ink-900);
+  color: var(--color-ink-100);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  color-scheme: dark;
+}
+
+/* Thin dark scrollbars */
+* { scrollbar-width: thin; scrollbar-color: var(--color-ink-600) transparent; }
+
+.panel {
+  @apply rounded-xl border border-ink-700 bg-ink-850/90;
+}
+.panel-title {
+  @apply flex items-center gap-2 border-b border-ink-700 px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-400;
+}
+.btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg border border-ink-600 bg-ink-800 px-3 py-1.5 text-sm text-ink-100 transition hover:border-ink-500 hover:bg-ink-700 disabled:cursor-not-allowed disabled:opacity-40;
+}
+.btn-primary {
+  @apply border-transparent bg-brand-500 font-medium text-white shadow-lg shadow-brand-500/20 hover:bg-brand-400;
+}
+.btn-danger { @apply hover:border-red-500/60 hover:text-red-300; }
+.chip { @apply inline-flex items-center gap-1 rounded-full border border-ink-600 bg-ink-800 px-2 py-0.5 text-xs text-ink-300; }
+
+/* highlight.js uses its own theme; make the block blend in */
+pre code.hljs { background: transparent; padding: 0; }
